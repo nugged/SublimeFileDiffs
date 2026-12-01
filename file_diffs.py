@@ -220,6 +220,9 @@ class FileDiffCommand(sublime_plugin.TextCommand):
                         to_file = None
                     # Use a dialog to block st and wait for the closing of the diff tool
                     if sublime.ok_cancel_dialog("Apply changes from tempfile after external diff tool execution?"):
+                        # Callers always receive paths in their original operand order.
+                        if options.get('reverse'):
+                            from_file, to_file = to_file, from_file
                         post_diff_tool(from_file, to_file)
         except Exception as e:
             # some basic logging here, since we are cluttering the /tmp folder
@@ -309,17 +312,22 @@ class FileDiffReplaceCommand(sublime_plugin.TextCommand):
 
 class FileDiffClipboardCommand(FileDiffCommand):
     def run(self, edit, **kwargs):
-        to_file = self.get_file_name(self.view, 'untitled')
-        for region in self.view.sel():
-            if not region.empty():
-                to_file += ' (Selection)'
-                break
+        view = self.view
+        revision = view.change_count()
+        selections = [region for region in view.sel() if not region.empty()]
+        to_file = self.get_file_name(view, 'untitled')
+        if selections:
+            to_file += ' (Selection)'
+            kwargs['force_temp_files'] = True
         clipboard = sublime.get_clipboard()
-        def on_post_diff_tool(from_file, to_file):
-            self.update_view(self.view, to_file)
-            sublime.set_clipboard(self.get_content_from_file(from_file))
-
         reverse = kwargs.get('reverse') or get_setting('reverse_clipboard', False)
+
+        def on_post_diff_tool(clipboard_file, view_file):
+            if view.is_valid() and view.change_count() == revision:
+                self.update_view(view, view_file, selections=selections)
+            if clipboard_file and sublime.get_clipboard() == clipboard:
+                sublime.set_clipboard(self.get_content_from_file(clipboard_file))
+
         kwargs.update({'post_diff_tool': on_post_diff_tool, 'reverse': reverse})
 
         self.run_diff(clipboard, self.diff_content(self.view),
@@ -390,9 +398,25 @@ SAVED_SELECTION_TOKEN = re.compile(r"\w+(?:['’]\w+)*|[^\S\r\n]+|\r\n|[\r\n]|[^
 def selection_diff_blocks(before, after, before_start=0, after_start=0, autojunk=True):
     before_offsets = [before_start] + [before_start + offset for offset in accumulate(map(len, before))]
     after_offsets = [after_start] + [after_start + offset for offset in accumulate(map(len, after))]
-    matcher = difflib.SequenceMatcher(None, before, after, autojunk=autojunk)
-    return [(kind, before_offsets[a], before_offsets[b], after_offsets[c], after_offsets[d])
-            for kind, a, b, c, d in matcher.get_opcodes()]
+    # Anchor unchanged edges before SequenceMatcher filters frequent items.
+    prefix = 0
+    before_end, after_end = len(before), len(after)
+    while prefix < min(before_end, after_end) and before[prefix] == after[prefix]:
+        prefix += 1
+    while min(before_end, after_end) > prefix and before[before_end - 1] == after[after_end - 1]:
+        before_end -= 1
+        after_end -= 1
+    blocks = []
+    if prefix:
+        blocks.append(('equal', before_start, before_offsets[prefix], after_start, after_offsets[prefix]))
+    matcher = difflib.SequenceMatcher(None, before[prefix:before_end], after[prefix:after_end], autojunk=autojunk)
+    for kind, a, b, c, d in matcher.get_opcodes():
+        blocks.append((kind, before_offsets[prefix + a], before_offsets[prefix + b],
+                       after_offsets[prefix + c], after_offsets[prefix + d]))
+    if before_end < len(before):
+        blocks.append(('equal', before_offsets[before_end], before_offsets[-1],
+                       after_offsets[after_end], after_offsets[-1]))
+    return blocks
 
 
 def saved_selection_text(saved, current, ranges):
@@ -468,7 +492,6 @@ class FileDiffSavedCommand(FileDiffCommand):
         selections = [region for region in view.sel() if not region.empty()]
         from_name, to_name = file_name, file_name + ' (Unsaved)'
         revision = view.change_count()
-        reverse = kwargs.get('reverse', False)
 
         if selections:
             ranges = [(region.begin(), region.end()) for region in selections]
@@ -478,8 +501,7 @@ class FileDiffSavedCommand(FileDiffCommand):
             kwargs['force_temp_files'] = True
             kwargs['saved_selection'] = True
 
-        def on_post_diff_tool(from_file, to_file):
-            edited_file = from_file if reverse else to_file
+        def on_post_diff_tool(from_file, edited_file):
             if edited_file and view.is_valid() and view.change_count() == revision:
                 self.update_view(view, edited_file, selections=selections)
 
@@ -597,7 +619,6 @@ class FileDiffTabCommand(FileDiffCommand):
 
         selections = [region for region in source.sel() if not region.empty()]
         source_revision = source.change_count()
-        reverse = kwargs.get('reverse', False)
 
         def on_done(index):
             if index < 0:
@@ -616,8 +637,7 @@ class FileDiffTabCommand(FileDiffCommand):
             target_revision = target.change_count()
             source_text = ''.join(source.substr(region) for region in selections) if selections else self.diff_content(source, use_selection=False)
 
-            def on_post_diff_tool(from_file, to_file):
-                source_file, target_file = (to_file, from_file) if reverse else (from_file, to_file)
+            def on_post_diff_tool(source_file, target_file):
                 if source.is_valid() and source.change_count() == source_revision:
                     self.update_view(source, source_file, selections=selections)
                 if target.is_valid() and target.change_count() == target_revision:
@@ -642,7 +662,9 @@ class FileDiffTabCommand(FileDiffCommand):
             if hasattr(sublime, 'QuickPanelItem'):
                 items = [sublime.QuickPanelItem(title, details=details) for title, details in rows]
             else:
-                items = [[title] + details for title, details in rows]
+                # Older quick panels flatten the rows to a fixed number of columns.
+                width = max(len(details) for title, details in rows)
+                items = [[title] + details + [''] * (width - len(details)) for title, details in rows]
             panel_options = {}
             if int(sublime.version()) >= 4081:
                 panel_options['placeholder'] = ('Compare selection with an open tab' if selections
@@ -672,14 +694,19 @@ class FileDiffPreviousCommand(FileDiffCommand):
             return
 
         use_selection = use_previous_selections(previous, current)
+        previous_ranges = [region for region in previous.sel() if not region.empty()] if use_selection else []
+        current_ranges = [region for region in current.sel() if not region.empty()] if use_selection else []
+        previous_revision, current_revision = previous.change_count(), current.change_count()
 
-        def on_post_diff_tool(from_file, to_file):
-            if previous.is_valid():
-                self.update_view(previous, from_file, use_selection)
-            if current.is_valid():
-                self.update_view(current, to_file, use_selection)
+        def on_post_diff_tool(previous_file, current_file):
+            if previous.is_valid() and previous.change_count() == previous_revision:
+                self.update_view(previous, previous_file, selections=previous_ranges)
+            if current.is_valid() and current.change_count() == current_revision:
+                self.update_view(current, current_file, selections=current_ranges)
 
-        kwargs.update({'post_diff_tool': on_post_diff_tool})
+        kwargs['post_diff_tool'] = on_post_diff_tool
+        if previous_ranges or current_ranges:
+            kwargs['force_temp_files'] = True
         self.run_diff(self.diff_content(previous, use_selection), self.diff_content(current, use_selection),
             from_file=self.get_file_name(previous, 'untitled (Previous)'),
             to_file=self.get_file_name(current, 'untitled (Current)'),
